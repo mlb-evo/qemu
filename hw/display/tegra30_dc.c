@@ -124,6 +124,65 @@ static unsigned tegra30_dc_bytes_per_pixel(uint32_t color_depth)
 }
 
 /*
+ * Framebuffer geometry of window w: the address of the first row in memory,
+ * its size and stride, whether rows are scanned upwards (then display row y
+ * is memory row height - 1 - y) and the byte swap. Returns the pixman format,
+ * 0 if the window is off or not usable.
+ */
+static pixman_format_code_t tegra30_dc_window_fb(Tegra30DCState *s, int w,
+                                                 hwaddr *addr,
+                                                 uint32_t *width,
+                                                 uint32_t *height,
+                                                 uint32_t *stride,
+                                                 bool *flip,
+                                                 uint32_t *byte_swap)
+{
+    Tegra30DCWindow *win = &s->win[w];
+    pixman_format_code_t fmt;
+    unsigned bpp;
+    uint32_t ww, wh, ws;
+
+    if (!(win->win_options & WIN_ENABLE) || win->start_addr == 0) {
+        return 0;
+    }
+
+    fmt = tegra30_dc_pixman_format(win->color_depth);
+    bpp = tegra30_dc_bytes_per_pixel(win->color_depth);
+    if (fmt == 0 || bpp == 0) {
+        return 0;
+    }
+
+    ww = (win->size >> SIZE_H_SHIFT) & SIZE_MASK;
+    wh = (win->size >> SIZE_V_SHIFT) & SIZE_MASK;
+    if (ww == 0 || wh == 0) {
+        return 0;
+    }
+
+    ws = win->line_stride & LINE_STRIDE_MASK;
+    if (ws == 0) {
+        ws = ww * bpp;
+    }
+
+    uint32_t h_offset = win->capture_regs[0x106];
+    uint32_t v_offset = win->capture_regs[0x108];
+    *flip = win->win_options & WIN_V_DIRECTION;
+    /* V_OFFSET names the first scanned row. Keep the old implicit-last-row
+     * convention for guests which only program V_DIRECTION. */
+    if (*flip && v_offset) {
+        if (v_offset < wh - 1) {
+            return 0;
+        }
+        v_offset -= wh - 1;
+    }
+    *addr = (hwaddr)win->start_addr + h_offset + (hwaddr)v_offset * ws;
+    *byte_swap = win->capture_regs[1] & 3;
+    *width = ww;
+    *height = wh;
+    *stride = ws;
+    return fmt;
+}
+
+/*
  * Work out the framebuffer geometry for the first enabled window.  Falls back
  * to a blank default panel if nothing is enabled/programmed yet.  Returns the
  * pixman format (0 means "render blank").
@@ -139,49 +198,11 @@ static pixman_format_code_t tegra30_dc_active_fb(Tegra30DCState *s,
     *flip = false;
     *byte_swap = 0;
     for (int w = 0; w < TEGRA30_DC_NUM_WINDOWS; w++) {
-        Tegra30DCWindow *win = &s->win[w];
-        pixman_format_code_t fmt;
-        unsigned bpp;
-        uint32_t ww, wh, ws;
-
-        if (!(win->win_options & WIN_ENABLE) || win->start_addr == 0) {
-            continue;
+        pixman_format_code_t fmt = tegra30_dc_window_fb(s, w, addr, width, height,
+                                                        stride, flip, byte_swap);
+        if (fmt) {
+            return fmt;
         }
-
-        fmt = tegra30_dc_pixman_format(win->color_depth);
-        bpp = tegra30_dc_bytes_per_pixel(win->color_depth);
-        if (fmt == 0 || bpp == 0) {
-            continue;
-        }
-
-        ww = (win->size >> SIZE_H_SHIFT) & SIZE_MASK;
-        wh = (win->size >> SIZE_V_SHIFT) & SIZE_MASK;
-        if (ww == 0 || wh == 0) {
-            continue;
-        }
-
-        ws = win->line_stride & LINE_STRIDE_MASK;
-        if (ws == 0) {
-            ws = ww * bpp;
-        }
-
-        uint32_t h_offset = win->capture_regs[0x106];
-        uint32_t v_offset = win->capture_regs[0x108];
-        *flip = win->win_options & WIN_V_DIRECTION;
-        /* V_OFFSET names the first scanned row. Keep the old implicit-last-row
-         * convention for guests which only program V_DIRECTION. */
-        if (*flip && v_offset) {
-            if (v_offset < wh - 1) {
-                continue;
-            }
-            v_offset -= wh - 1;
-        }
-        *addr = (hwaddr)win->start_addr + h_offset + (hwaddr)v_offset * ws;
-        *byte_swap = win->capture_regs[1] & 3;
-        *width = ww;
-        *height = wh;
-        *stride = ws;
-        return fmt;
     }
 
     /* Nothing enabled: blank panel at DISP_ACTIVE (or the default) size. */
@@ -224,6 +245,158 @@ static void tegra30_dc_blank(Tegra30DCState *s, uint32_t width, uint32_t height)
     s->last_format = 0;
 }
 
+/*
+ * Several enabled windows: blend them as the Tegra 2/3 DC does. Each window
+ * has a weight register for each overlap case (DC_WIN_BLEND_NOKEY 0x70f,
+ * 1WIN 0x710, 2WIN_X 0x711, 2WIN_Y 0x712, 3WIN_XY 0x713; X and Y are the
+ * other two windows in A, B, C order): [3:2] control (0 fixed weight
+ * [15:8], 1 alpha, 2 dependent: one minus the other windows' weights,
+ * 3 premultiplied alpha). kdgui_2dmgr puts the HMI in window A with
+ * premultiplied alpha and the LVDS capture in window B, dependent, so the
+ * video shows where the HMI is transparent. Colour keys are not modelled.
+ * R8G8B8A8 and B8G8R8A8 carry alpha; other formats count as opaque.
+ */
+typedef struct DCLayer {
+    uint8_t *data;
+    hwaddr addr, mapsize;
+    uint32_t x, y, width, height, stride, depth, swap;
+    bool flip;
+} DCLayer;
+
+static unsigned tegra30_dc_layers(Tegra30DCState *s, DCLayer *layer, int *index)
+{
+    unsigned count = 0;
+    for (int w = 0; w < TEGRA30_DC_NUM_WINDOWS; w++) {
+        DCLayer *l = &layer[count];
+        pixman_format_code_t fmt = tegra30_dc_window_fb(s, w, &l->addr, &l->width, &l->height,
+                                                        &l->stride, &l->flip, &l->swap);
+        if (!fmt || PIXMAN_FORMAT_BPP(fmt) != 32) {
+            continue;
+        }
+        l->x = s->win[w].position & SIZE_MASK;
+        l->y = (s->win[w].position >> 16) & SIZE_MASK;
+        l->depth = s->win[w].color_depth & COLOR_DEPTH_MASK;
+        index[count++] = w;
+    }
+    return count;
+}
+
+static bool tegra30_dc_compose(Tegra30DCState *s, DCLayer *layer, int *index, unsigned count)
+{
+    uint32_t width = (s->disp_active >> SIZE_H_SHIFT) & SIZE_MASK;
+    uint32_t height = (s->disp_active >> SIZE_V_SHIFT) & SIZE_MASK;
+    if (width == 0 || height == 0) {
+        width = layer[0].x + layer[0].width;
+        height = layer[0].y + layer[0].height;
+    }
+    for (unsigned i = 0; i < count; i++) {
+        DCLayer *l = &layer[i];
+        hwaddr size = (hwaddr)l->stride * (l->height - 1) + (hwaddr)l->width * 4;
+        l->mapsize = size;
+        l->data = address_space_map(&address_space_memory, l->addr, &l->mapsize, false,
+                                    MEMTXATTRS_UNSPECIFIED);
+        if (!l->data || l->mapsize != size) {
+            for (unsigned j = 0; j <= i; j++) {
+                if (layer[j].data) {
+                    address_space_unmap(&address_space_memory, layer[j].data,
+                                        layer[j].mapsize, false, 0);
+                }
+            }
+            return false;
+        }
+    }
+    DisplaySurface *surface = qemu_console_surface(s->con);
+    if (!surface || surface_width(surface) != width || surface_height(surface) != height ||
+        !surface_is_allocated(surface) || surface_format(surface) != PIXMAN_x8r8g8b8) {
+        qemu_console_resize(s->con, width, height);
+        surface = qemu_console_surface(s->con);
+    }
+    for (uint32_t y = 0; surface && y < height; y++) {
+        uint32_t *dst = (uint32_t *)((uint8_t *)surface_data(surface) +
+                                     (size_t)y * surface_stride(surface));
+        for (uint32_t x = 0; x < width; x++) {
+            float rgb[TEGRA30_DC_NUM_WINDOWS][3], alpha[TEGRA30_DC_NUM_WINDOWS];
+            int cover[TEGRA30_DC_NUM_WINDOWS];
+            unsigned n = 0;
+            for (unsigned i = 0; i < count; i++) {
+                DCLayer *l = &layer[i];
+                if (x < l->x || y < l->y || x >= l->x + l->width || y >= l->y + l->height) {
+                    continue;
+                }
+                uint32_t row = y - l->y;
+                const uint8_t *src = l->data +
+                    (size_t)(l->flip ? l->height - 1 - row : row) * l->stride + (x - l->x) * 4;
+                unsigned xor_byte = l->swap == 2 ? 3 : 0;
+                uint8_t b[4];
+                for (unsigned k = 0; k < 4; k++) {
+                    b[k] = src[k ^ xor_byte];
+                }
+                /* R8G8B8A8: bytes R, G, B, A; B8G8R8A8: B, G, R, A. */
+                bool bgr = l->depth == WIN_COLOR_DEPTH_B8G8R8A8;
+                rgb[n][0] = b[bgr ? 2 : 0] / 255.0f;
+                rgb[n][1] = b[1] / 255.0f;
+                rgb[n][2] = b[bgr ? 0 : 2] / 255.0f;
+                alpha[n] = l->depth == WIN_COLOR_DEPTH_B8G8R8A8 ||
+                           l->depth == WIN_COLOR_DEPTH_R8G8B8A8 ? b[3] / 255.0f : 1.0f;
+                cover[n++] = index[i];
+            }
+            float out[3] = {0, 0, 0}, used = 0;
+            uint32_t controls[TEGRA30_DC_NUM_WINDOWS];
+            for (unsigned i = 0; i < n; i++) {
+                unsigned reg = 0x10;
+                if (n == 2) {
+                    int other = cover[1 - i];
+                    reg = other == (cover[i] == 0 ? 1 : 0) ? 0x11 : 0x12;
+                } else if (n == 3) {
+                    reg = 0x13;
+                }
+                controls[i] = s->win[cover[i]].capture_regs[reg];
+            }
+            for (int pass = 0; pass < 2; pass++) {
+                for (unsigned i = 0; i < n; i++) {
+                    unsigned control = (controls[i] >> 2) & 3;
+                    float weight, colour;
+                    if ((control == 2) != (pass == 1)) {
+                        continue;
+                    }
+                    switch (control) {
+                    case 0:
+                        weight = colour = ((controls[i] >> 8) & 0xff) / 255.0f;
+                        break;
+                    case 1:
+                        weight = colour = alpha[i];
+                        break;
+                    case 3:
+                        weight = alpha[i];
+                        colour = 1;
+                        break;
+                    default:
+                        weight = colour = used < 1 ? 1 - used : 0;
+                        break;
+                    }
+                    for (unsigned k = 0; k < 3; k++) {
+                        out[k] += rgb[i][k] * colour;
+                    }
+                    used += weight;
+                }
+            }
+            uint32_t pixel = 0;
+            for (unsigned k = 0; k < 3; k++) {
+                float v = out[k] > 1 ? 255 : out[k] * 255 + 0.5f;
+                pixel |= (uint32_t)v << (16 - 8 * k);
+            }
+            dst[x] = pixel;
+        }
+    }
+    for (unsigned i = 0; i < count; i++) {
+        address_space_unmap(&address_space_memory, layer[i].data, layer[i].mapsize, false, 0);
+    }
+    s->surface_valid = false;
+    s->last_format = 0;
+    qemu_console_update_full(s->con);
+    return true;
+}
+
 static bool tegra30_dc_update_display(void *opaque)
 {
     Tegra30DCState *s = opaque;
@@ -235,6 +408,34 @@ static bool tegra30_dc_update_display(void *opaque)
     void *data;
     bool flip;
 
+    /* TEGRA_DC_WINDOWS=1: log the windows' state whenever it changes. */
+    if (getenv("TEGRA_DC_WINDOWS")) {
+        char now[512];
+        int n = 0;
+        for (int w = 0; w < TEGRA30_DC_NUM_WINDOWS; w++) {
+            uint32_t *r = s->win[w].capture_regs;
+            n += snprintf(now + n, sizeof(now) - n,
+                          " %c opt %08x depth %x pos %08x size %08x stride %x addr %08x"
+                          " swap %x blend %x %x %x %x %x;", 'A' + w,
+                          s->win[w].win_options, s->win[w].color_depth, s->win[w].position,
+                          s->win[w].size, s->win[w].line_stride, s->win[w].start_addr,
+                          r[1], r[0x0f], r[0x10], r[0x11], r[0x12], r[0x13]);
+        }
+        static char last[2][512];
+        int dc = s->con && qemu_console_get_index(s->con) > 0;
+        if (strcmp(now, last[dc])) {
+            strcpy(last[dc], now);
+            fprintf(stderr, "dc%d windows:%s\n", dc, now);
+        }
+    }
+    {
+        DCLayer layer[TEGRA30_DC_NUM_WINDOWS];
+        int index[TEGRA30_DC_NUM_WINDOWS];
+        unsigned count = tegra30_dc_layers(s, layer, index);
+        if (count > 1 && tegra30_dc_compose(s, layer, index, count)) {
+            return true;
+        }
+    }
     format = tegra30_dc_active_fb(s, &addr, &width, &height, &stride, &flip,
                                  &byte_swap);
     if (format == 0) {

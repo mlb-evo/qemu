@@ -5,6 +5,7 @@
 #include "hw/core/irq.h"
 #include "qemu/module.h"
 #include "qemu/log.h"
+#include "qemu/timer.h"
 #include "qemu/host-utils.h"
 #include "system/address-spaces.h"
 #include "migration/vmstate.h"
@@ -116,6 +117,128 @@ static bool host1x_gr2d_method(Tegra30Host1xState *s, unsigned cls,
     return true;
 }
 
+/*
+ * VI and ISP (classes 0x30, 0x31), as devg-nvcapture (TVMR) drives them for
+ * the FPK's LVDS input on CSI port A. There is no capture hardware behind
+ * it: a single-shot PPA capture (CSI_PIXEL_STREAM_PPA_COMMAND 0x20a, low
+ * bits 5) writes a test picture into the ISP output buffer one frame later
+ * and increments VI_CONT_SYNCPT_CSI_PPA_FRAME_END's syncpoint (0x01d: [7:0]
+ * syncpoint, bit 8 enable). The buffer: ISP 0x10 address, 0x0c size
+ * (height << 16 | width), 0x18 line stride; 4 bytes a pixel.
+ * Other INCR_SYNCPTs (method 0, [7:0] syncpoint, [15:8] condition) increment
+ * at once with condition 0, one frame later otherwise.
+ * Register meanings are inferred from the writes (FPK1 run), not from a
+ * register manual.
+ */
+#define VI_FRAME_NS (16 * 1000 * 1000)
+#define VI_PPA_COMMAND 0x20a
+#define VI_PPA_FRAME_END 0x01d
+#define ISP_ADDRESS 0x10
+#define ISP_SIZE 0x0c
+#define ISP_STRIDE 0x18
+
+static void host1x_vi_picture(Tegra30Host1xState *s)
+{
+    unsigned width = s->isp[ISP_SIZE] & 0xffff, height = s->isp[ISP_SIZE] >> 16;
+    unsigned stride = s->isp[ISP_STRIDE] & 0xffff;
+    hwaddr pa;
+    if (!width || !height || stride < width * 4 || width > 2048 || height > 2048 ||
+        !tegra30_mc_translate(s->mc, 0x250, s->isp[ISP_ADDRESS], &pa)) {
+        return;
+    }
+    /* Eight vertical bars (R, G, B, white, ...), a grey ramp below and a
+       white square that moves a pixel a frame, so motion shows. */
+    static const uint8_t bars[8][3] = {{255, 0, 0}, {0, 255, 0}, {0, 0, 255}, {255, 255, 255},
+                                       {255, 255, 0}, {0, 255, 255}, {255, 0, 255}, {0, 0, 0}};
+    g_autofree uint8_t *line = g_malloc(stride);
+    unsigned box = s->vi_frames % (width > 64 ? width - 64 : 1);
+    for (unsigned y = 0; y < height; y++) {
+        for (unsigned x = 0; x < width; x++) {
+            uint8_t *p = line + x * 4;
+            if (y >= height / 2 - 32 && y < height / 2 + 32 && x >= box && x < box + 64) {
+                p[0] = p[1] = p[2] = 255;
+            } else if (y < height * 3 / 4) {
+                memcpy(p, bars[x * 8 / width], 3);
+            } else {
+                p[0] = p[1] = p[2] = x * 255 / width;
+            }
+            p[3] = 255;
+        }
+        address_space_write(&address_space_memory, pa + (hwaddr)y * stride,
+                            MEMTXATTRS_UNSPECIFIED, line, width * 4);
+    }
+}
+
+static void host1x_vi_frame(void *opaque)
+{
+    Tegra30Host1xState *s = opaque;
+    if (s->vi_shot == 1) {
+        s->vi_shot = 2;
+        host1x_vi_picture(s);
+        s->vi_frames++;
+        if (getenv("TEGRA_VI_DEBUG")) {
+            fprintf(stderr, "vi: frame %u into %08x\n", s->vi_frames, s->isp[ISP_ADDRESS]);
+        }
+        if (s->vi[VI_PPA_FRAME_END] & 0x100) {
+            tegra30_host1x_increment(s, s->vi[VI_PPA_FRAME_END] & 0xff);
+        }
+    }
+    unsigned count = s->vi_pending_count;
+    uint32_t ids[16];
+    memcpy(ids, s->vi_pending, sizeof(ids));
+    s->vi_pending_count = 0;
+    for (unsigned i = 0; i < count; i++) {
+        if (getenv("TEGRA_VI_DEBUG")) {
+            fprintf(stderr, "vi: frame syncpoint %u\n", ids[i]);
+        }
+        tegra30_host1x_increment(s, ids[i]);
+    }
+}
+
+static bool host1x_vi_method(Tegra30Host1xState *s, unsigned cls, unsigned method,
+                             uint32_t value)
+{
+    if (getenv("TEGRA_VI_DEBUG")) {
+        fprintf(stderr, "vi: class %02x reg %03x <- %08x\n", cls, method, value);
+    }
+    if (cls == 0x31) {
+        if (method == ISP_ADDRESS && value != s->isp[ISP_ADDRESS]) {
+            s->vi_shot = 0;
+        }
+        if (method < ARRAY_SIZE(s->isp)) {
+            s->isp[method] = value;
+        }
+        return true;
+    }
+    if (method < ARRAY_SIZE(s->vi)) {
+        s->vi[method] = value;
+    }
+    if (method == VI_PPA_COMMAND) {
+        /* A channel retried after a failed wait sends the start again: one
+           frame per start, until a stop or another buffer. */
+        if ((value & 7) == 5 && s->vi_shot == 0) {
+            s->vi_shot = 1;
+            if (!timer_pending(s->vi_timer)) {
+                timer_mod(s->vi_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + VI_FRAME_NS);
+            }
+        } else if ((value & 7) != 5) {
+            s->vi_shot = 0;
+        }
+    }
+    if (method == 0) {
+        unsigned id = value & 0xff, cond = (value >> 8) & 0xff;
+        if (cond == 0) {
+            tegra30_host1x_increment(s, id);
+        } else if (s->vi_pending_count < ARRAY_SIZE(s->vi_pending)) {
+            s->vi_pending[s->vi_pending_count++] = id;
+            if (!timer_pending(s->vi_timer)) {
+                timer_mod(s->vi_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + VI_FRAME_NS);
+            }
+        }
+    }
+    return true;
+}
+
 static bool host1x_method(Tegra30Host1xState *s, unsigned ch,
                           unsigned method, uint32_t value)
 {
@@ -126,6 +249,9 @@ static bool host1x_method(Tegra30Host1xState *s, unsigned ch,
     if (cls == 0x51 || cls == 0x52 || cls == 0x55 ||
         cls == 0x56 || cls == 0x59 || cls == 0x5a) {
         return host1x_gr2d_method(s, cls, method, value);
+    }
+    if (cls == 0x30 || cls == 0x31) {
+        return host1x_vi_method(s, cls, method, value);
     }
     if (cls == 0x70 || cls == 0x71) {
         hwaddr base = cls == 0x70 ? 0x54200000 : 0x54240000;
@@ -407,6 +533,12 @@ static void host1x_reset(DeviceState *dev)
     memset(s->gr2d, 0, sizeof(s->gr2d));
     memset(s->channel_class, 0, sizeof(s->channel_class));
     s->running = s->rerun = false;
+    memset(s->vi, 0, sizeof(s->vi));
+    memset(s->isp, 0, sizeof(s->isp));
+    s->vi_shot = 0;
+    s->vi_frames = 0;
+    s->vi_pending_count = 0;
+    timer_del(s->vi_timer);
     qemu_set_irq(s->irq, 0);
 }
 
@@ -417,6 +549,7 @@ static void host1x_init(Object *obj)
                           TYPE_TEGRA30_HOST1X, 0x24000);
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
     sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq);
+    s->vi_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, host1x_vi_frame, s);
 }
 
 static const VMStateDescription host1x_vmstate = {

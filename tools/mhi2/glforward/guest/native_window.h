@@ -138,8 +138,10 @@ void *eglCreateImageKHR(void *dpy,void *ctx,u32 target,void *buffer,const i32 *a
         char log[96];int n=snprintf(log,sizeof(log),"glbridge: eglCreateImageKHR target %x unsupported\n",target);
         write(2,log,n);egl_error=0x300c;return 0;
     }
+    /* Layout 0 (this bridge's CWM buffers) or 1, NvRmSurfaceLayout_Pitch
+     * (devg-nvcapture's capture stream): both pitch-linear. */
     struct NvSurface *b=buffer;
-    if(!b->width||!b->height||b->width>2048||b->height>2048||b->layout||b->pitch<b->width*4||
+    if(!b->width||!b->height||b->width>2048||b->height>2048||b->layout>1||b->pitch<b->width*4||
        b->pitch>8192||b->offset>native.size(b->mem)||b->height>(native.size(b->mem)-b->offset)/b->pitch){
         char log[160];int n=snprintf(log,sizeof(log),
             "glbridge: rejected NvRm surface %ux%u fmt %x layout %u pitch %u off %u kind %x mem size %u\n",

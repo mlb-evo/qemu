@@ -214,3 +214,25 @@ What to expect: Stage1/2 boot, then the Stage3 fallback after about 65 s;
 roughly two minutes in, the viewer follows `grengme`'s service menu ("Main",
 "Debugging", "GSS"). The cluster HMI (`gtf2`) does not draw, and the guest
 display controller stays black: see the firmware research notes for why.
+
+## LVDS input (test picture)
+
+`-machine fpk1,lvds-lock=on` drives `csi_lock` (GPIO I5) high, a locked
+LVDS link from the head unit. `kdgui_2dmgr` then starts CSI capturing
+through `devg-nvcapture`, which programs VI (host1x class 0x30) and ISP
+(class 0x31) through the channels. The host1x model keeps those writes and
+plays the capture hardware: each single-shot PPA capture writes a test
+picture (eight colour bars over a grey ramp, a moving white square) into
+the ISP output buffer and increments the frame-end syncpoint one frame
+later. The register meanings are inferred from the writes, not from a
+register manual.
+
+`kdgui_2dmgr` shows the captured frames in display window B, under the HMI
+in window A. The display controller model blends several enabled windows
+by their BLEND registers (fixed weight, alpha, dependent, premultiplied
+alpha; colour keys not modelled), so the picture shows where the HMI's
+alpha is below one, as in the KDK hole. The GL bridge accepts the capture
+buffers' NvRm surfaces (layout 1, pitch-linear).
+
+`TEGRA_VI_DEBUG=1` logs the VI/ISP writes and frames, `TEGRA_DC_WINDOWS=1`
+the display windows' state.

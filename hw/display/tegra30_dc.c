@@ -391,6 +391,27 @@ static bool tegra30_dc_compose(Tegra30DCState *s, DCLayer *layer, int *index, un
     for (unsigned i = 0; i < count; i++) {
         address_space_unmap(&address_space_memory, layer[i].data, layer[i].mapsize, false, 0);
     }
+    /* TEGRA_DC_DUMP=DIR: the blended picture once a (virtual) second, as
+       DIR/dc_NNNNN.ppm, NNNNN the second. */
+    const char *dump = getenv("TEGRA_DC_DUMP");
+    int64_t second = qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) / 1000;
+    if (dump && surface && second != s->dump_second) {
+        s->dump_second = second;
+        g_autofree char *path = g_strdup_printf("%s/dc_%05" PRId64 ".ppm", dump, second);
+        FILE *f = fopen(path, "wb");
+        if (f) {
+            fprintf(f, "P6\n%u %u\n255\n", width, height);
+            for (uint32_t y = 0; y < height; y++) {
+                const uint32_t *row = (const uint32_t *)((uint8_t *)surface_data(surface) +
+                                                         (size_t)y * surface_stride(surface));
+                for (uint32_t x = 0; x < width; x++) {
+                    uint8_t rgb[3] = {row[x] >> 16, row[x] >> 8, row[x]};
+                    fwrite(rgb, 1, 3, f);
+                }
+            }
+            fclose(f);
+        }
+    }
     s->surface_valid = false;
     s->last_format = 0;
     qemu_console_update_full(s->con);
@@ -600,6 +621,11 @@ static void tegra30_dc_frame(void *opaque)
         s->regs[0x37] |= 6; /* FRAME_END and V_BLANK */
         s->regs[0x41] = 0; /* Pending state committed at frame boundary. */
         tegra30_dc_update_irq(s);
+        /* Without a display window nothing refreshes the console. */
+        if (getenv("TEGRA_DC_DUMP") &&
+            qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) / 1000 != s->dump_second) {
+            tegra30_dc_update_display(s);
+        }
         timer_mod(s->frame_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 16666667);
     }
 }

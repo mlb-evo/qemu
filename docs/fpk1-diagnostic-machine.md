@@ -235,4 +235,6 @@ alpha is below one, as in the KDK hole. The GL bridge accepts the capture
 buffers' NvRm surfaces (layout 1, pitch-linear).
 
 `TEGRA_VI_DEBUG=1` logs the VI/ISP writes and frames, `TEGRA_DC_WINDOWS=1`
-the display windows' state.
+the display windows' state. `TEGRA_DC_DUMP=DIR` writes the blended picture
+once a virtual second as `DIR/dc_NNNNN.ppm`, also without a display
+window.

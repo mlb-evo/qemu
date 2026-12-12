@@ -106,15 +106,10 @@ class Qnx6Builder:
         return k
 
 # ---- inode entry (128 bytes) ----
-def pack_inode(size, mode, status, ptr, levels, links=1):
+def pack_inode(size, mode, status, ptr, levels, links=1, *, uid=0, gid=0, times=(0, 0, 0, 0)):
     b = bytearray(128)
     struct.pack_into("<Q", b, 0, size)          # di_size
-    struct.pack_into("<I", b, 8, 0)             # uid
-    struct.pack_into("<I", b, 12, 0)            # gid
-    struct.pack_into("<I", b, 16, 0)            # ftime
-    struct.pack_into("<I", b, 20, 0)            # mtime
-    struct.pack_into("<I", b, 24, 0)            # atime
-    struct.pack_into("<I", b, 28, 0)            # ctime
+    struct.pack_into("<6I", b, 8, uid, gid, *times)  # uid/gid/ftime/mtime/atime/ctime
     struct.pack_into("<H", b, 32, mode)         # di_mode
     struct.pack_into("<H", b, 34, links)            # di_ext_mode
     for i in range(16):
@@ -142,9 +137,22 @@ SB1_ACTIVE = int(os.environ.get("QNX6_SB1_ACTIVE", "0"))  # 1 => SB#1 serial hig
 VOLID = int(os.environ.get("QNX6_VOLID", "0"))
 INODE_SLACK = int(os.environ.get("QNX6_INODE_SLACK", "0"))
 
-def build(srcdir, outpath, slack_blocks=512, partition_blocks=None):
-    qb = Qnx6Builder(outpath, slack_blocks)
+def build(srcdir, outpath, slack_blocks=512, partition_blocks=None, *,
+          inode_metadata=None, final_sb_area=None):
+    """Build a host-side volume. Optional metadata is an explicit path map.
 
+    Keys are absolute-in-volume paths (including '/'); values contain mode,
+    uid, gid, times (four integer fields), status. The legacy defaults remain
+    unchanged. final_sb_area reserves trailing bytes for the second superblock;
+    it defaults to one block, as in the original writer.
+    """
+    if final_sb_area is None:
+        final_sb_area = BS
+    if final_sb_area < BS or final_sb_area % BS:
+        raise ValueError("final_sb_area must be a positive whole number of blocks")
+    final_sb_blocks = final_sb_area // BS
+    if inode_metadata is not None and partition_blocks is not None:
+        raise ValueError("metadata profile requires explicit slack sizing")
     # ---- phase 1: assign inode numbers (DFS), root = 1 ----
     nodes = []   # (ino, path, parent_ino, kind)  kind: 'd','f','l'
     ino_counter = [1]
@@ -176,6 +184,25 @@ def build(srcdir, outpath, slack_blocks=512, partition_blocks=None):
             if k == 'd':
                 queue.append((cino, full))
     num_inodes = ino_counter[0]
+    metadata_by_ino = {}
+    if inode_metadata is not None:
+        paths = {('/' if ino == 1 else '/' + os.path.relpath(path, srcdir)): (ino, kind)
+                 for ino, path, _, kind in nodes}
+        if set(paths) != set(inode_metadata):
+            raise ValueError("inode_metadata must describe exactly the source tree")
+        kinds = {'d': 0o040000, 'f': 0o100000, 'l': 0o120000}
+        for path, (ino, kind) in paths.items():
+            item = inode_metadata[path]
+            if item['mode'] & 0o170000 != kinds[kind]:
+                raise ValueError(f"inode_metadata type mismatch: {path}")
+            if len(item['times']) != 4:
+                raise ValueError(f"inode_metadata timestamp count: {path}")
+            # Validate encodings before allocating filesystem blocks.
+            struct.pack("<H6IB", item['mode'], item['uid'], item['gid'],
+                        *item['times'], item['status'])
+            metadata_by_ino[ino] = item
+
+    qb = Qnx6Builder(outpath, slack_blocks)
 
     # ---- phase 2a: build per-inode DATA bytes (registers long names), count blocks ----
     inode_data = {}      # ino -> (data_bytes, mode, status)
@@ -237,8 +264,12 @@ def build(srcdir, outpath, slack_blocks=512, partition_blocks=None):
         data, mode, status = inode_data[ino]
         ptr, levels, size = qb.write_file_blocks(data, 'user')
         if isinstance(data, mmap.mmap): data.close()
+        item = metadata_by_ino.get(ino)
+        if item is not None:
+            mode, status = item['mode'], item['status']
         inode_entries[ino] = pack_inode(size, mode, status, ptr, levels,
-            2 + sum(k == "d" for _, _, k in children[ino]) if mode & 0o170000 == 0o040000 else 1)
+            2 + sum(k == "d" for _, _, k in children[ino]) if mode & 0o170000 == 0o040000 else 1,
+            **({key: item[key] for key in ('uid', 'gid', 'times')} if item is not None else {}))
     if qb.long_names:
         long_blocks = []
         for nm in qb.long_names:
@@ -286,9 +317,9 @@ def build(srcdir, outpath, slack_blocks=512, partition_blocks=None):
 
     # ---- assemble & write image ----
     if partition_blocks is not None:
-        num_blocks = max(num_blocks, partition_blocks - SBLKS_OFF - 1)
+        num_blocks = max(num_blocks, partition_blocks - SBLKS_OFF - final_sb_blocks)
         free_blocks = num_blocks - used_total
-    total_disk_blocks = num_blocks + SBLKS_OFF + 1   # +1 for SB#2 area
+    total_disk_blocks = num_blocks + SBLKS_OFF + final_sb_blocks
     f = qb.f
     f.truncate(total_disk_blocks * BS)
     # bootblock zeros already (sparse). write data blocks.

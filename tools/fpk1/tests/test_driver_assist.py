@@ -93,7 +93,7 @@ class Checks(unittest.TestCase):
         app = QApplication.instance() or QApplication([])
         peer = KssPeer(Path('/unused'))
         window = AssistPanel(peer, lambda text: None)
-        self.assertEqual(len(window.controls), 126)
+        self.assertEqual(len(window.controls), 133)
         self.assertTrue(peer.assist_commands.empty())
         checkbox = window.controls['ACC_KBI', 'available']
         checkbox.click()

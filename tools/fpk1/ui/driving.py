@@ -13,7 +13,7 @@ class DrivingPanel(QWidget):
         root = QVBoxLayout(self)
         note = QLabel('Пресет повторяется по кругу: скорость (SPD_HMI_01), обороты '
                       '(TCH_HMI_EngineRPM) и передача (Gear_Display) отправляются 10 раз в секунду. '
-                      'Свет и ассистенты — на вкладке Driver assist.')
+                      'Свет — на вкладке «Свет и значки», ассистенты — Driver assist.')
         note.setWordWrap(True)
         root.addWidget(note)
         self.presets = QComboBox()

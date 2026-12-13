@@ -11,7 +11,7 @@ from hmi.driver_assist import limits
 
 GROUPS = {
     'ACC': ('ACC_KBI', 'ACC_HMI_Display', 'ACC_HMI_Ring', 'ACC_02', 'ACC_12', 'ACC_14', 'ACC_13_HMIStatus'),
-    'Lane / lamps': ('LDW_02', 'TelltaleAALA_Display', 'TelltaleHMI_Display'),
+    'Lane / lamps': ('LDW_02', 'TelltaleAALA_Display', 'TelltaleHMI_Display', 'TelltaleHMI_Blink'),
     'Cruise / limiter': ('TSK_07',),
     'Signs': ('VZE_01', 'VZE_Timeout'),
     'Night Vision': ('HMI_C_NightVision_Display', 'HMI_C_NightVision_Parameters'),

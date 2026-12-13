@@ -287,6 +287,9 @@ class Viewer(QWidget):
         self.assist = AssistPanel(kss, self.keys_status.setText)
         self.tabs.addTab(main, 'Лог и руль')
         self.tabs.addTab(self.assist, 'Driver assist')
+        from ui.telltales import TelltalesPanel
+        self.telltales = TelltalesPanel(kss,self.keys_status.setText)
+        self.tabs.addTab(self.telltales,'Свет и значки')
         from ui.tpms import TpmsPanel
         self.tpms = TpmsPanel(kss, self.keys_status.setText)
         self.tabs.addTab(self.tpms, 'TPMS')
@@ -367,6 +370,9 @@ class PeerWindow(QWidget):
         self.assist = AssistPanel(kss, self.keys_status.setText)
         self.tabs.addTab(main, 'Лог и руль')
         self.tabs.addTab(self.assist, 'Driver assist')
+        from ui.telltales import TelltalesPanel
+        self.telltales = TelltalesPanel(kss,self.keys_status.setText)
+        self.tabs.addTab(self.telltales,'Свет и значки')
         from ui.tpms import TpmsPanel
         self.tpms = TpmsPanel(kss, self.keys_status.setText)
         self.tabs.addTab(self.tpms, 'TPMS')

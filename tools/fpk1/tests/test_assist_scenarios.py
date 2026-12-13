@@ -129,9 +129,10 @@ class Checks(unittest.TestCase):
             peer = KssPeer(Path('/unused.sock'))
             window = make(peer)
             self.assertEqual([window.tabs.tabText(i) for i in range(window.tabs.count())],
-                             ['Лог и руль', 'Driver assist', 'TPMS', 'Navigation', 'Движение', 'Media', 'Бортовой компьютер'])
+                             ['Лог и руль', 'Driver assist', 'Свет и значки', 'TPMS', 'Navigation', 'Движение', 'Media', 'Бортовой компьютер'])
             self.assertIs(window.tabs.widget(1), window.assist)
-            self.assertIs(window.tabs.widget(2), window.tpms)
+            self.assertIs(window.tabs.widget(2), window.telltales)
+            self.assertIs(window.tabs.widget(3), window.tpms)
             self.assertFalse(window.assist.isWindow())
             self.assertIs(window.assist.window(), window)
             window.tabs.setCurrentIndex(1)

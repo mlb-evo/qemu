@@ -108,6 +108,7 @@ class Checks(unittest.TestCase):
             peer.tick()
             lamp_data = [value for key, value in rte_messages(peer) if key == signal_id]
             self.assertEqual(lamp_data[-1][0], 0xc0)
+            self.assertEqual([value for key,value in rte_messages(peer) if key==0x354][-1][:2],b'\x01\x00')
             while peer.outbox:
                 peer.delivered(peer.next_frame())
             clock.return_value += .151

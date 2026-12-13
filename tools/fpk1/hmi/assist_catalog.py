@@ -7,6 +7,13 @@ import sys
 sys.dont_write_bytecode = True
 
 SIGNALS = {
+    'ConfigM_Application_Coding': (0x267, 4, (
+        ('extra_low_beam', (16,), False),
+        ('production_mode', (15,), False),
+    )),
+    'SyncM_HMI_BlinkTrigger': (0xe2, 1, (
+        ('phase', (0,), False),
+    )),
     'ACC_KBI': (0x293, 1, (
         ('available', (0,), False),
     )),
@@ -134,6 +141,19 @@ SIGNALS = {
         ('tt_emergencyBrake_b', (10,), False),
         ('tt_laserLight_b', (11,), False),
     )),
+    # Original gss_ipc unpackers 0x167504 and 0x168048; scalar 0x164370.
+    'TelltaleHMI_Blink': (0x354, 2, (
+        ('rdk_hmi', (0,1), False), ('lim_blink', (2,3), False),
+        ('acc_ego_blink', (4,5), False), ('acc_radar_blink', (6,7), False),
+        ('acc_lead_blink1', (8,9), False), ('acc_lead_blink2', (10,), False),
+        ('sta_red_blink', (11,12), False),
+    )),
+    'ActTest_CommonSoftLEDs': (0x3f6, 2, tuple(
+        (name, (bit,), False) for bit,name in enumerate((
+            'HighBeamIndicator','DimmedHeadLamp','HighBeamAssistant','HighBeamAssistantAUTO',
+            'SeatBelt','ESPControl','ESPOFFControl','TPMS','TrailerFlasher')))),
+    'ActWarningLamp_Activate': (0x3f8, 1, (('active', tuple(range(8)), False),)),
+    'BlinkerStatus_TrailerOutput': (0xd7, 1, (('active', tuple(range(8)), False),)),
     'VZE_01': (0x212, 7, (
         ('VZE_Verkehrszeichen_1_uint8', (32, 33, 34, 35, 36, 37, 38, 39), False),
         ('VZE_Verkehrszeichen_2_uint8', (40, 41, 42, 43, 44, 45, 46, 47), False),

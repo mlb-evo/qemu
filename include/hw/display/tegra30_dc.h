@@ -53,6 +53,7 @@ struct Tegra30DCState {
     QEMUTimer *frame_timer;
     Tegra30Host1xState *host1x;
     uint32_t pending_sync[32];
+    int64_t dump_second;  /* TEGRA_DC_DUMP: the last second written */
 
     /* Flat backing store so any unmodelled register reads back what was
      * written; the interpreted registers are mirrored into the fields below. */

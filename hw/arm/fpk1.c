@@ -15,6 +15,7 @@
 #include "hw/core/boards.h"
 #include "hw/arm/tegra30.h"
 #include "hw/core/loader.h"
+#include "hw/core/irq.h"
 #include "hw/core/qdev-properties.h"
 #include "hw/i2c/i2c.h"
 #include "hw/misc/tegra30_slink.h"
@@ -35,6 +36,7 @@ typedef struct FPK1MachineState {
     char *load_address;
     char *entry_address;
     char *nor_image;
+    bool lvds_lock;
     MemoryRegion nor;
     uint64_t entry_pc;
     MemoryRegion gl_mmio;
@@ -233,6 +235,16 @@ static const MemoryRegionOps gl_ops = {
 };
 
 
+static bool fpk1_get_lvds_lock(Object *obj, Error **errp)
+{
+    return ((FPK1MachineState *)obj)->lvds_lock;
+}
+
+static void fpk1_set_lvds_lock(Object *obj, bool value, Error **errp)
+{
+    ((FPK1MachineState *)obj)->lvds_lock = value;
+}
+
 static char *fpk1_get_load(Object *obj, Error **errp)
 {
     return g_strdup(((FPK1MachineState *)obj)->load_address);
@@ -394,6 +406,18 @@ static void fpk1_init(MachineState *machine)
                                                  TEGRA30_GPIO_NR(29, 7)));
 
     /*
+     * The LVDS deserializer's lock output: libcal reads it through
+     * /dev/nvgpio/csi_lock, which reads GPIO I5 (the FPK table keeps the CSI
+     * pins from board revision 600). kdgui_2dmgr's capture layer starts CSI
+     * capturing only while it is high ("GPIO available and low ---> don't
+     * start") and reports it as the Capturing lock pin. There is no LVDS
+     * input yet: lvds-lock=on only pretends a locked link.
+     */
+    if (ms->lvds_lock) {
+        qemu_set_irq(qdev_get_gpio_in(DEVICE(&soc->gpio), TEGRA30_GPIO_NR(8, 5)), 1);
+    }
+
+    /*
      * devg-nvtmon (Stage3) reads an NCT1008-compatible local/remote diode
      * sensor at 0x4c through /dev/i2c5, the DVC controller; its
      * /dev/nvtmon/current* nodes feed gtf2's temperature monitor.
@@ -469,6 +493,10 @@ static void fpk1_machine_init(MachineClass *mc)
                                   fpk1_get_nor_image, fpk1_set_nor_image);
     object_class_property_set_description(OBJECT_CLASS(mc), "nor-image",
         "Optional raw read-only NOR image at 0x48000000 (diagnostic only)");
+    object_class_property_add_bool(OBJECT_CLASS(mc), "lvds-lock",
+                                   fpk1_get_lvds_lock, fpk1_set_lvds_lock);
+    object_class_property_set_description(OBJECT_CLASS(mc), "lvds-lock",
+        "Drive csi_lock (GPIO I5) high: a locked LVDS link without video");
     mc->desc = "FPK1 experimental Tegra30 diagnostic boot (not full board)";
     mc->init = fpk1_init;
     mc->min_cpus = TEGRA30_NUM_PROCS;
